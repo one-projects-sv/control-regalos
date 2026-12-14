@@ -307,6 +307,7 @@ if menu == "📝 Registrar Entrega":
     termino = st.text_input(
         "Buscar por código o nombre/apellido:",
         placeholder="Ej: 12345 o Tobar",
+        key="busqueda_termino",
     )
 
     if termino:
@@ -320,16 +321,50 @@ if menu == "📝 Registrar Entrega":
             df_resultados = calcular_estado_entregas(df_resultados, df_entregas)
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
-            st.subheader("Selecciona el empleado:")
-            opciones = df_resultados.apply(
-                lambda r: f"{r['codigo']} - {r['nombre']} ({r['compania']})", axis=1
-            ).tolist()
-            seleccion = st.selectbox("Empleados encontrados:", opciones)
 
-            if seleccion:
-                codigo_sel = int(seleccion.split(" - ")[0])
-                empleado = df_resultados[df_resultados["codigo"] == codigo_sel].iloc[0]
+            # --- Preparar tabla visual de coincidencias ---
+            df_vista = df_resultados[[
+                "codigo", "nombre", "compania", "area",
+                "tiene_pavo", "tiene_gift_card", "completo"
+            ]].copy()
+            df_vista["Pavo"] = df_vista["tiene_pavo"].apply(lambda x: "✅" if x == 1 else "❌")
+            df_vista["Gift Card"] = df_vista["tiene_gift_card"].apply(lambda x: "✅" if x == 1 else "❌")
+            df_vista["Estado"] = df_vista.apply(
+                lambda r: "Completado" if r["completo"]
+                    else ("Pendiente" if (r["tiene_pavo"] == 0 and r["tiene_gift_card"] == 0)
+                          else "Incompleto"),
+                axis=1,
+            )
+            df_vista = df_vista[[
+                "codigo", "nombre", "compania", "area",
+                "Pavo", "Gift Card", "Estado"
+            ]]
 
+            st.subheader("Coincidencias encontradas — haz clic en una fila para seleccionar:")
+            event = st.dataframe(
+                df_vista,
+                on_select="rerun",
+                selection_mode="single-row",
+                hide_index=True,
+                use_container_width=True,
+                key="tabla_busqueda",
+            )
+
+            # Extraer fila seleccionada (defensivo contra versiones)
+            try:
+                selected_rows = list(event.selection.rows)
+            except (AttributeError, TypeError):
+                selected_rows = []
+
+            if not selected_rows:
+                st.info("👆 Selecciona una fila de la tabla para registrar la entrega.")
+            else:
+                idx = selected_rows[0]
+                empleado = df_resultados.iloc[idx]
+                codigo_sel = int(empleado["codigo"])
+
+                st.markdown("---")
+                st.subheader("Empleado seleccionado")
                 st.markdown(
                     f"**Empleado:** {empleado['nombre']}  \n"
                     f"**Código:** {empleado['codigo']}  \n"
@@ -391,6 +426,8 @@ if menu == "📝 Registrar Entrega":
 
                             if exitos:
                                 st.success(f"✅ Registrado(s): {', '.join(exitos)}")
+                                # Limpiar búsqueda y selección para el siguiente registro
+                                st.session_state["busqueda_termino"] = ""
                                 st.rerun()
                             for e in errores:
                                 st.error(e)
