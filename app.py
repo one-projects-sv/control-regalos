@@ -10,6 +10,11 @@ st.set_page_config(page_title="Control de Entrega de Regalos", layout="wide")
 # CLIENTE SUPABASE POR SESIÓN
 # ============================================================
 def get_supabase():
+    """
+    Crea un cliente Supabase aislado por sesión de navegador.
+    NO usar @st.cache_resource: en Streamlit todos los usuarios
+    comparten recursos cacheados y se filtraría la sesión de auth.
+    """
     if "supabase_client" not in st.session_state:
         st.session_state.supabase_client = create_client(
             st.secrets["SUPABASE_URL"],
@@ -53,9 +58,11 @@ def logout():
         get_supabase().auth.sign_out()
     except Exception:
         pass
-    for key in ["user", "supabase_client", "empleado_sel_codigo", 
-                "busqueda_termino", "ultimo_termino", "animacion_registro", 
-                "limpiar_busqueda", "mensaje_registro"]:
+    for key in [
+        "user", "supabase_client", "empleado_sel_codigo", "empleado_sel_data",
+        "busqueda_termino", "ultimo_termino", "animacion_registro",
+        "limpiar_solo_busqueda", "limpiar_todo", "mensaje_registro"
+    ]:
         st.session_state.pop(key, None)
     st.rerun()
 
@@ -88,6 +95,11 @@ def obtener_entregas():
     return pd.DataFrame(resp.data)
 
 def buscar_empleados(termino):
+    """
+    Busca empleados por código o nombre.
+    Consultas separadas (sin or_()) porque el filtro compuesto
+    or_() con ilike falla silenciosamente en varias versiones.
+    """
     if not termino or not termino.strip():
         return pd.DataFrame()
 
@@ -167,6 +179,7 @@ def diagnostico_busqueda(termino):
             st.error(f"Error de conexión con Supabase: {e}")
 
 def registrar_entrega(codigo, tipo_regalo):
+    """Inserta una entrega con errores traducidos a mensajes claros."""
     try:
         get_supabase().table("entregas").insert({
             "codigo_empleado": codigo,
@@ -195,6 +208,11 @@ def registrar_entrega(codigo, tipo_regalo):
         return False, f"Error inesperado: {msg}"
 
 def calcular_estado_entregas(df_empleados, df_entregas):
+    """
+    Añade columnas tiene_pavo, tiene_gift_card, completo e incompleto.
+    Garantiza que ambas columnas existan aunque la tabla entregas
+    solo tenga registros de uno de los dos regalos.
+    """
     if df_empleados is None or df_empleados.empty:
         return pd.DataFrame(
             columns=[
@@ -320,14 +338,20 @@ st.markdown("---")
 if menu == "📝 Registrar Entrega":
     st.header("Registrar Entrega de Regalo")
 
-    # --- 1. Limpiar búsqueda ANTES de instanciar el widget ---
-    if st.session_state.get("limpiar_busqueda"):
+    # --- 1. Limpiezas previas ANTES de instanciar widgets ---
+    if st.session_state.get("limpiar_solo_busqueda"):
         st.session_state["busqueda_termino"] = ""
-        st.session_state.pop("ultimo_termino", None)
-        st.session_state.pop("empleado_sel_codigo", None)
-        st.session_state["limpiar_busqueda"] = False
+        st.session_state["ultimo_termino"] = ""
+        st.session_state["limpiar_solo_busqueda"] = False
 
-    # --- 2. Animación de confirmación (tras un registro exitoso) ---
+    if st.session_state.get("limpiar_todo"):
+        st.session_state["busqueda_termino"] = ""
+        st.session_state["ultimo_termino"] = ""
+        st.session_state.pop("empleado_sel_codigo", None)
+        st.session_state.pop("empleado_sel_data", None)
+        st.session_state["limpiar_todo"] = False
+
+    # --- 2. Animación de confirmación tras registrar ---
     if st.session_state.get("animacion_registro"):
         st.balloons()
         st.toast(st.session_state.get("mensaje_registro", "✅ Entrega registrada"), icon="🎉")
@@ -341,7 +365,7 @@ if menu == "📝 Registrar Entrega":
         key="busqueda_termino",
     )
 
-    # --- 4. Recuadro de resumen global debajo de la búsqueda ---
+    # --- 4. Recuadro resumen global debajo de la búsqueda ---
     df_todos_emp = obtener_empleados()
     df_todas_ent = obtener_entregas()
     df_global = calcular_estado_entregas(df_todos_emp, df_todas_ent)
@@ -366,12 +390,12 @@ if menu == "📝 Registrar Entrega":
             f"**Solo Gift Card:** {solo_gc_global} de {total_global} ({pct_solo_gc:.1f}%)"
         )
 
-    # --- 5. Si cambia el término, limpiar selección previa ---
-    if termino != st.session_state.get("ultimo_termino", ""):
-        st.session_state["ultimo_termino"] = termino
-        st.session_state.pop("empleado_sel_codigo", None)
-
+    # --- 5. Lógica principal: búsqueda vs empleado seleccionado ---
     if termino:
+        # Al escribir una nueva búsqueda, se oculta cualquier selección previa
+        st.session_state.pop("empleado_sel_codigo", None)
+        st.session_state.pop("empleado_sel_data", None)
+
         df_resultados = buscar_empleados(termino)
 
         if df_resultados.empty:
@@ -381,9 +405,8 @@ if menu == "📝 Registrar Entrega":
             df_resultados = calcular_estado_entregas(df_resultados, df_todas_ent)
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
-
-            # --- Lista visible de coincidencias ---
             st.subheader("Coincidencias encontradas:")
+
             for _, r in df_resultados.iterrows():
                 cod = int(r["codigo"])
                 ya_pavo = r["tiene_pavo"] == 1
@@ -406,90 +429,96 @@ if menu == "📝 Registrar Entrega":
                             "Seleccionar",
                             key=f"sel_{cod}",
                             use_container_width=True,
-                            type=(
-                                "primary"
-                                if st.session_state.get("empleado_sel_codigo") == cod
-                                else "secondary"
-                            ),
+                            type="primary",
                         ):
                             st.session_state["empleado_sel_codigo"] = cod
+                            st.session_state["empleado_sel_data"] = r.to_dict()
+                            st.session_state["limpiar_solo_busqueda"] = True
                             st.rerun()
 
-            # --- Panel de registro ---
-            codigo_sel = st.session_state.get("empleado_sel_codigo")
-            if codigo_sel is not None and codigo_sel in df_resultados["codigo"].values:
-                st.markdown("---")
-                empleado = df_resultados[df_resultados["codigo"] == codigo_sel].iloc[0]
+    elif st.session_state.get("empleado_sel_data") is not None:
+        # --- Panel exclusivo del empleado seleccionado ---
+        empleado = st.session_state["empleado_sel_data"]
+        codigo_sel = int(empleado["codigo"])
 
-                st.subheader("Empleado seleccionado")
-                st.markdown(
-                    f"**Empleado:** {empleado['nombre']}  \n"
-                    f"**Código:** {empleado['codigo']}  \n"
-                    f"**Compañía:** {empleado['compania']}  \n"
-                    f"**Área:** {empleado.get('area', 'N/A')}"
+        col_titulo, col_volver = st.columns([4, 1.5])
+        with col_titulo:
+            st.subheader("Empleado seleccionado")
+        with col_volver:
+            if st.button("✖ Cambiar / Nueva búsqueda", use_container_width=True):
+                st.session_state.pop("empleado_sel_codigo", None)
+                st.session_state.pop("empleado_sel_data", None)
+                st.rerun()
+
+        with st.container(border=True):
+            st.markdown(
+                f"**Empleado:** {empleado['nombre']}  \n"
+                f"**Código:** {codigo_sel}  \n"
+                f"**Compañía:** {empleado['compania']}  \n"
+                f"**Área:** {empleado.get('area', 'N/A')}"
+            )
+
+        tiene_pavo = int(empleado["tiene_pavo"]) == 1
+        tiene_gc = int(empleado["tiene_gift_card"]) == 1
+
+        if tiene_pavo and tiene_gc:
+            st.error(
+                "⚠️ **Este empleado ya recibió ambos regalos "
+                "(Pavo y Gift Card).** No se puede registrar nuevamente."
+            )
+        else:
+            st.subheader("Regalos a entregar:")
+            col1, col2 = st.columns(2)
+
+            with col1:
+                pavo_disabled = tiene_pavo
+                pavo_check = st.checkbox(
+                    "🍗 Pavo",
+                    value=False,
+                    disabled=pavo_disabled,
+                    key=f"pavo_{codigo_sel}",
                 )
+                if pavo_disabled:
+                    st.caption("✅ Ya entregado")
 
-                tiene_pavo = empleado["tiene_pavo"] == 1
-                tiene_gc = empleado["tiene_gift_card"] == 1
+            with col2:
+                gc_disabled = tiene_gc
+                gc_check = st.checkbox(
+                    "💳 Gift Card",
+                    value=False,
+                    disabled=gc_disabled,
+                    key=f"gc_{codigo_sel}",
+                )
+                if gc_disabled:
+                    st.caption("✅ Ya entregado")
 
-                if tiene_pavo and tiene_gc:
-                    st.error(
-                        "⚠️ **Este empleado ya recibió ambos regalos "
-                        "(Pavo y Gift Card).** No se puede registrar nuevamente."
-                    )
+            if st.button("✅ Registrar Entrega", type="primary"):
+                if not pavo_check and not gc_check:
+                    st.warning("Selecciona al menos un regalo para registrar.")
                 else:
-                    st.subheader("Regalos a entregar:")
-                    col1, col2 = st.columns(2)
-
-                    with col1:
-                        pavo_disabled = tiene_pavo
-                        pavo_check = st.checkbox(
-                            "🍗 Pavo",
-                            value=False,
-                            disabled=pavo_disabled,
-                            key=f"pavo_{codigo_sel}",
-                        )
-                        if pavo_disabled:
-                            st.caption("✅ Ya entregado")
-
-                    with col2:
-                        gc_disabled = tiene_gc
-                        gc_check = st.checkbox(
-                            "💳 Gift Card",
-                            value=False,
-                            disabled=gc_disabled,
-                            key=f"gc_{codigo_sel}",
-                        )
-                        if gc_disabled:
-                            st.caption("✅ Ya entregado")
-
-                    if st.button("✅ Registrar Entrega", type="primary"):
-                        if not pavo_check and not gc_check:
-                            st.warning("Selecciona al menos un regalo para registrar.")
+                    exitos, errores = [], []
+                    if pavo_check and not pavo_disabled:
+                        ok, err = registrar_entrega(codigo_sel, "pavo")
+                        if ok:
+                            exitos.append("Pavo")
                         else:
-                            exitos, errores = [], []
-                            if pavo_check and not pavo_disabled:
-                                ok, err = registrar_entrega(codigo_sel, "pavo")
-                                if ok:
-                                    exitos.append("Pavo")
-                                else:
-                                    errores.append(f"Pavo: {err}")
-                            if gc_check and not gc_disabled:
-                                ok, err = registrar_entrega(codigo_sel, "gift_card")
-                                if ok:
-                                    exitos.append("Gift Card")
-                                else:
-                                    errores.append(f"Gift Card: {err}")
+                            errores.append(f"Pavo: {err}")
+                    if gc_check and not gc_disabled:
+                        ok, err = registrar_entrega(codigo_sel, "gift_card")
+                        if ok:
+                            exitos.append("Gift Card")
+                        else:
+                            errores.append(f"Gift Card: {err}")
 
-                            if exitos:
-                                st.session_state["mensaje_registro"] = (
-                                    f"✅ Registrado(s): {', '.join(exitos)}"
-                                )
-                                st.session_state["animacion_registro"] = True
-                                st.session_state["limpiar_busqueda"] = True
-                                st.rerun()
-                            for e in errores:
-                                st.error(e)
+                    if exitos:
+                        st.session_state["mensaje_registro"] = (
+                            f"✅ Registrado(s): {', '.join(exitos)}"
+                        )
+                        st.session_state["animacion_registro"] = True
+                        st.session_state["limpiar_todo"] = True
+                        st.rerun()
+                    for e in errores:
+                        st.error(e)
 
 # ============================================================
 # SECCIÓN 2: DASHBOARD
