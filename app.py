@@ -26,8 +26,8 @@ def get_supabase():
 # LOGIN / LOGOUT
 # ============================================================
 def login_screen():
-    st.title("🔐 Iniciar Sesión")
-    st.caption("Control de Entrega de Regalos · Fiesta")
+    st.title("🎁 Control de Regalos")
+    st.caption("Inicia sesión para continuar")
 
     with st.form("login_form", clear_on_submit=False):
         username = st.text_input("Usuario", placeholder="ej: juan.perez")
@@ -40,7 +40,6 @@ def login_screen():
             st.error("Debes ingresar usuario y contraseña.")
             return
 
-        # Internamente se agrega el dominio @fiesta.com
         email = f"{user_clean}@fiesta.com"
 
         try:
@@ -94,9 +93,8 @@ def obtener_entregas():
 def buscar_empleados(termino):
     """
     Busca empleados por código o nombre.
-    Estrategia robusta: consultas separadas (sin or_()) porque
-    el filtro compuesto or_() con ilike falla silenciosamente
-    en varias versiones de PostgREST.
+    Consultas separadas (sin or_()) porque el filtro compuesto
+    or_() con ilike falla silenciosamente en varias versiones.
     """
     if not termino or not termino.strip():
         return pd.DataFrame()
@@ -106,7 +104,6 @@ def buscar_empleados(termino):
     resultados = []
     errores = []
 
-    # 1) Búsqueda por nombre (ilike directo sobre la columna)
     try:
         resp = sb.table("listado").select("*").ilike("nombre", f"%{termino}%").execute()
         if resp.data:
@@ -114,7 +111,6 @@ def buscar_empleados(termino):
     except Exception as e:
         errores.append(f"Búsqueda por nombre falló: {e}")
 
-    # 2) Búsqueda por código (solo si el término es numérico)
     if termino.isdigit():
         try:
             resp2 = sb.table("listado").select("*").eq("codigo", int(termino)).execute()
@@ -134,27 +130,23 @@ def buscar_empleados(termino):
     return df
 
 def diagnostico_busqueda(termino):
-    """Muestra info útil cuando la búsqueda devuelve 0 resultados."""
     with st.expander("🔍 Ver diagnóstico"):
         try:
             sb = get_supabase()
 
-            # 1) ¿La sesión sigue viva?
             session = sb.auth.get_session()
             if session is None:
                 st.error("⚠️ Tu sesión expiró. Cierra sesión y vuelve a entrar.")
                 return
             st.success(f"✅ Sesión activa: {session.user.email}")
 
-            # 2) ¿RLS bloquea la tabla?
             try:
                 resp = sb.table("listado").select("codigo", count="exact").limit(1).execute()
                 st.write(f"Registros accesibles en `listado`: **{resp.count}**")
                 if resp.count == 0:
                     st.error(
-                        "⚠️ La tabla `listado` devuelve 0 filas para tu usuario. "
-                        "Esto es síntoma de RLS: falta una política SELECT para el rol `authenticated`. "
-                        "Ejecuta en Supabase:\n\n"
+                        "⚠️ La tabla `listado` devuelve 0 filas. "
+                        "Falta política SELECT para `authenticated`:\n\n"
                         "```sql\n"
                         "CREATE POLICY \"listado_select_authenticated\"\n"
                         "  ON listado FOR SELECT TO authenticated USING (true);\n"
@@ -165,16 +157,14 @@ def diagnostico_busqueda(termino):
                 st.error(f"Error consultando `listado`: {e}")
                 return
 
-            # 3) Mostrar muestra de nombres para inspección
             try:
                 muestra = sb.table("listado").select("codigo,nombre").limit(10).execute()
                 if muestra.data:
-                    st.write("Primeros 10 registros visibles (para verificar formato):")
+                    st.write("Primeros 10 registros visibles:")
                     st.dataframe(pd.DataFrame(muestra.data), hide_index=True)
             except Exception as e:
                 st.warning(f"No se pudo obtener muestra: {e}")
 
-            # 4) Prueba directa con el término
             st.write(f"Término buscado: `{termino}` (largo: {len(termino)})")
             st.info(
                 "Si los registros SÍ son accesibles pero tu término no coincide, "
@@ -185,6 +175,7 @@ def diagnostico_busqueda(termino):
             st.error(f"Error de conexión con Supabase: {e}")
 
 def registrar_entrega(codigo, tipo_regalo):
+    """Inserta una entrega con errores traducidos a mensajes claros."""
     try:
         get_supabase().table("entregas").insert({
             "codigo_empleado": codigo,
@@ -193,7 +184,28 @@ def registrar_entrega(codigo, tipo_regalo):
         }).execute()
         return True, None
     except Exception as e:
-        return False, str(e)
+        msg = str(e)
+
+        # 42501: RLS bloqueando
+        if "42501" in msg or "row-level security" in msg.lower():
+            return False, (
+                "RLS bloqueando INSERT en `entregas`. Ejecuta en Supabase:\n\n"
+                "```sql\n"
+                "CREATE POLICY \"entregas_insert_authenticated\"\n"
+                "  ON entregas FOR INSERT TO authenticated WITH CHECK (true);\n"
+                "```"
+            )
+
+        # 23505: duplicado (por la restricción UNIQUE)
+        if "23505" in msg or "duplicate key" in msg.lower():
+            return False, "Este regalo ya fue registrado para este empleado (duplicado)."
+
+        # 23503: FK violada
+        if "23503" in msg or "foreign key" in msg.lower():
+            return False, "El código de empleado no existe en la tabla `listado`."
+
+        # Cualquier otro error: mostrarlo tal cual
+        return False, f"Error inesperado: {msg}"
 
 def calcular_estado_entregas(df_empleados, df_entregas):
     if df_entregas.empty:
@@ -230,12 +242,10 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
     pdf.ln(4)
 
     for compania, grupo in df.groupby("compania", sort=True):
-        # Encabezado de compañía
         pdf.set_font("Arial", "B", 12)
         pdf.set_fill_color(220, 230, 245)
         pdf.cell(0, 8, f"  Compañía: {compania}", ln=True, fill=True)
 
-        # Cabeceras de columnas
         pdf.set_font("Arial", "B", 9)
         pdf.cell(20, 7, "Código", border=1)
         pdf.cell(70, 7, "Nombre", border=1)
@@ -244,7 +254,6 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
         pdf.cell(35, 7, "Estado", border=1)
         pdf.ln()
 
-        # Subgrupo Completados
         completados = grupo[grupo["completo"] == True]
         if not completados.empty:
             pdf.set_font("Arial", "B", 9)
@@ -259,7 +268,6 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
                 pdf.cell(35, 6, "Completado", border=1)
                 pdf.ln()
 
-        # Subgrupo Incompletos
         incompletos = grupo[grupo["completo"] == False]
         if not incompletos.empty:
             pdf.set_font("Arial", "B", 9)
@@ -306,8 +314,7 @@ if menu == "📝 Registrar Entrega":
 
     termino = st.text_input(
         "Buscar por código o nombre/apellido:",
-        placeholder="Ej: 12345 o Tobar",
-        key="busqueda_termino",
+        placeholder="Ej: 12345 o juan",
     )
 
     if termino:
@@ -321,50 +328,16 @@ if menu == "📝 Registrar Entrega":
             df_resultados = calcular_estado_entregas(df_resultados, df_entregas)
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
+            st.subheader("Selecciona el empleado:")
+            opciones = df_resultados.apply(
+                lambda r: f"{r['codigo']} - {r['nombre']} ({r['compania']})", axis=1
+            ).tolist()
+            seleccion = st.selectbox("Empleados encontrados:", opciones)
 
-            # --- Preparar tabla visual de coincidencias ---
-            df_vista = df_resultados[[
-                "codigo", "nombre", "compania", "area",
-                "tiene_pavo", "tiene_gift_card", "completo"
-            ]].copy()
-            df_vista["Pavo"] = df_vista["tiene_pavo"].apply(lambda x: "✅" if x == 1 else "❌")
-            df_vista["Gift Card"] = df_vista["tiene_gift_card"].apply(lambda x: "✅" if x == 1 else "❌")
-            df_vista["Estado"] = df_vista.apply(
-                lambda r: "Completado" if r["completo"]
-                    else ("Pendiente" if (r["tiene_pavo"] == 0 and r["tiene_gift_card"] == 0)
-                          else "Incompleto"),
-                axis=1,
-            )
-            df_vista = df_vista[[
-                "codigo", "nombre", "compania", "area",
-                "Pavo", "Gift Card", "Estado"
-            ]]
+            if seleccion:
+                codigo_sel = int(seleccion.split(" - ")[0])
+                empleado = df_resultados[df_resultados["codigo"] == codigo_sel].iloc[0]
 
-            st.subheader("Coincidencias encontradas — haz clic en una fila para seleccionar:")
-            event = st.dataframe(
-                df_vista,
-                on_select="rerun",
-                selection_mode="single-row",
-                hide_index=True,
-                use_container_width=True,
-                key="tabla_busqueda",
-            )
-
-            # Extraer fila seleccionada (defensivo contra versiones)
-            try:
-                selected_rows = list(event.selection.rows)
-            except (AttributeError, TypeError):
-                selected_rows = []
-
-            if not selected_rows:
-                st.info("👆 Selecciona una fila de la tabla para registrar la entrega.")
-            else:
-                idx = selected_rows[0]
-                empleado = df_resultados.iloc[idx]
-                codigo_sel = int(empleado["codigo"])
-
-                st.markdown("---")
-                st.subheader("Empleado seleccionado")
                 st.markdown(
                     f"**Empleado:** {empleado['nombre']}  \n"
                     f"**Código:** {empleado['codigo']}  \n"
@@ -426,8 +399,6 @@ if menu == "📝 Registrar Entrega":
 
                             if exitos:
                                 st.success(f"✅ Registrado(s): {', '.join(exitos)}")
-                                # Limpiar búsqueda y selección para el siguiente registro
-                                st.session_state["busqueda_termino"] = ""
                                 st.rerun()
                             for e in errores:
                                 st.error(e)
