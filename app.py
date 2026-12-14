@@ -12,14 +12,13 @@ st.set_page_config(page_title="Control de Entrega de Regalos", layout="wide")
 def get_supabase():
     """
     Crea un cliente Supabase aislado por sesión de navegador.
-    Importante: NO usar @st.cache_resource aquí, porque en Streamlit
-    todos los usuarios comparten los recursos cacheados y se filtraría
-    la sesión de autenticación entre usuarios.
+    NO usar @st.cache_resource: en Streamlit todos los usuarios
+    comparten recursos cacheados y se filtraría la sesión de auth.
     """
     if "supabase_client" not in st.session_state:
         st.session_state.supabase_client = create_client(
             st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"]
+            st.secrets["SUPABASE_KEY"],
         )
     return st.session_state.supabase_client
 
@@ -53,7 +52,6 @@ def login_screen():
             st.session_state.user = resp.user
             st.rerun()
         except Exception:
-            # No mostramos el error técnico por seguridad
             st.error("❌ Credenciales incorrectas. Verifica tu usuario y contraseña.")
 
 def logout():
@@ -72,7 +70,6 @@ if "user" not in st.session_state or st.session_state.user is None:
     login_screen()
     st.stop()
 
-# Usuario autenticado
 usuario_email = st.session_state.user.email
 usuario_nombre = usuario_email.split("@")[0]
 
@@ -80,7 +77,14 @@ usuario_nombre = usuario_email.split("@")[0]
 # FUNCIONES DE DATOS
 # ============================================================
 def obtener_empleados():
-    resp = get_supabase().table("listado").select("*").order("compania").order("nombre").execute()
+    resp = (
+        get_supabase()
+        .table("listado")
+        .select("*")
+        .order("compania")
+        .order("nombre")
+        .execute()
+    )
     return pd.DataFrame(resp.data)
 
 def obtener_entregas():
@@ -88,14 +92,97 @@ def obtener_entregas():
     return pd.DataFrame(resp.data)
 
 def buscar_empleados(termino):
-    if not termino:
+    """
+    Busca empleados por código o nombre.
+    Estrategia robusta: consultas separadas (sin or_()) porque
+    el filtro compuesto or_() con ilike falla silenciosamente
+    en varias versiones de PostgREST.
+    """
+    if not termino or not termino.strip():
         return pd.DataFrame()
-    # Si el término es numérico, buscar por código exacto; también buscar por nombre
-    filtro = f"nombre.ilike.%{termino}%"
-    if termino.strip().isdigit():
-        filtro = f"codigo.eq.{termino.strip()}," + filtro
-    resp = get_supabase().table("listado").select("*").or_(filtro).execute()
-    return pd.DataFrame(resp.data)
+
+    termino = termino.strip()
+    sb = get_supabase()
+    resultados = []
+    errores = []
+
+    # 1) Búsqueda por nombre (ilike directo sobre la columna)
+    try:
+        resp = sb.table("listado").select("*").ilike("nombre", f"%{termino}%").execute()
+        if resp.data:
+            resultados.extend(resp.data)
+    except Exception as e:
+        errores.append(f"Búsqueda por nombre falló: {e}")
+
+    # 2) Búsqueda por código (solo si el término es numérico)
+    if termino.isdigit():
+        try:
+            resp2 = sb.table("listado").select("*").eq("codigo", int(termino)).execute()
+            if resp2.data:
+                resultados.extend(resp2.data)
+        except Exception as e:
+            errores.append(f"Búsqueda por código falló: {e}")
+
+    for e in errores:
+        st.warning(f"⚠️ {e}")
+
+    if not resultados:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(resultados).drop_duplicates(subset=["codigo"]).reset_index(drop=True)
+    df = df.sort_values("nombre").reset_index(drop=True)
+    return df
+
+def diagnostico_busqueda(termino):
+    """Muestra info útil cuando la búsqueda devuelve 0 resultados."""
+    with st.expander("🔍 Ver diagnóstico"):
+        try:
+            sb = get_supabase()
+
+            # 1) ¿La sesión sigue viva?
+            session = sb.auth.get_session()
+            if session is None:
+                st.error("⚠️ Tu sesión expiró. Cierra sesión y vuelve a entrar.")
+                return
+            st.success(f"✅ Sesión activa: {session.user.email}")
+
+            # 2) ¿RLS bloquea la tabla?
+            try:
+                resp = sb.table("listado").select("codigo", count="exact").limit(1).execute()
+                st.write(f"Registros accesibles en `listado`: **{resp.count}**")
+                if resp.count == 0:
+                    st.error(
+                        "⚠️ La tabla `listado` devuelve 0 filas para tu usuario. "
+                        "Esto es síntoma de RLS: falta una política SELECT para el rol `authenticated`. "
+                        "Ejecuta en Supabase:\n\n"
+                        "```sql\n"
+                        "CREATE POLICY \"listado_select_authenticated\"\n"
+                        "  ON listado FOR SELECT TO authenticated USING (true);\n"
+                        "```"
+                    )
+                    return
+            except Exception as e:
+                st.error(f"Error consultando `listado`: {e}")
+                return
+
+            # 3) Mostrar muestra de nombres para inspección
+            try:
+                muestra = sb.table("listado").select("codigo,nombre").limit(10).execute()
+                if muestra.data:
+                    st.write("Primeros 10 registros visibles (para verificar formato):")
+                    st.dataframe(pd.DataFrame(muestra.data), hide_index=True)
+            except Exception as e:
+                st.warning(f"No se pudo obtener muestra: {e}")
+
+            # 4) Prueba directa con el término
+            st.write(f"Término buscado: `{termino}` (largo: {len(termino)})")
+            st.info(
+                "Si los registros SÍ son accesibles pero tu término no coincide, "
+                "revisa mayúsculas/acentos. Prueba con solo una parte del nombre "
+                "o con el código numérico."
+            )
+        except Exception as e:
+            st.error(f"Error de conexión con Supabase: {e}")
 
 def registrar_entrega(codigo, tipo_regalo):
     try:
@@ -118,7 +205,7 @@ def calcular_estado_entregas(df_empleados, df_entregas):
             index="codigo_empleado",
             columns="tipo_regalo",
             values="id",
-            aggfunc="count"
+            aggfunc="count",
         ).fillna(0).astype(int).reset_index()
         pivot.columns.name = None
         pivot.rename(columns={"pavo": "tiene_pavo", "gift_card": "tiene_gift_card"}, inplace=True)
@@ -142,7 +229,6 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
     pdf.cell(0, 6, f"Generado: {datetime.now().strftime('%Y-%m-%d %H:%M')} por {usuario_email}", ln=True, align="C")
     pdf.ln(4)
 
-    # Agrupar por compañía
     for compania, grupo in df.groupby("compania", sort=True):
         # Encabezado de compañía
         pdf.set_font("Arial", "B", 12)
@@ -158,7 +244,7 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
         pdf.cell(35, 7, "Estado", border=1)
         pdf.ln()
 
-        # Subgrupo 1: Completados
+        # Subgrupo Completados
         completados = grupo[grupo["completo"] == True]
         if not completados.empty:
             pdf.set_font("Arial", "B", 9)
@@ -173,7 +259,7 @@ def generar_pdf(df, titulo="Reporte de Entregas"):
                 pdf.cell(35, 6, "Completado", border=1)
                 pdf.ln()
 
-        # Subgrupo 2: Incompletos
+        # Subgrupo Incompletos
         incompletos = grupo[grupo["completo"] == False]
         if not incompletos.empty:
             pdf.set_font("Arial", "B", 9)
@@ -220,17 +306,20 @@ if menu == "📝 Registrar Entrega":
 
     termino = st.text_input(
         "Buscar por código o nombre/apellido:",
-        placeholder="Ej: 12345 o Juan Pérez",
+        placeholder="Ej: 12345 o Tobar",
     )
 
     if termino:
         df_resultados = buscar_empleados(termino)
+
         if df_resultados.empty:
-            st.warning("No se encontraron empleados con ese criterio.")
+            st.warning(f"No se encontraron empleados con el criterio: **{termino}**")
+            diagnostico_busqueda(termino)
         else:
             df_entregas = obtener_entregas()
             df_resultados = calcular_estado_entregas(df_resultados, df_entregas)
 
+            st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
             st.subheader("Selecciona el empleado:")
             opciones = df_resultados.apply(
                 lambda r: f"{r['codigo']} - {r['nombre']} ({r['compania']})", axis=1
@@ -289,12 +378,16 @@ if menu == "📝 Registrar Entrega":
                             exitos, errores = [], []
                             if pavo_check and not pavo_disabled:
                                 ok, err = registrar_entrega(codigo_sel, "pavo")
-                                if ok: exitos.append("Pavo")
-                                else: errores.append(f"Pavo: {err}")
+                                if ok:
+                                    exitos.append("Pavo")
+                                else:
+                                    errores.append(f"Pavo: {err}")
                             if gc_check and not gc_disabled:
                                 ok, err = registrar_entrega(codigo_sel, "gift_card")
-                                if ok: exitos.append("Gift Card")
-                                else: errores.append(f"Gift Card: {err}")
+                                if ok:
+                                    exitos.append("Gift Card")
+                                else:
+                                    errores.append(f"Gift Card: {err}")
 
                             if exitos:
                                 st.success(f"✅ Registrado(s): {', '.join(exitos)}")
@@ -320,8 +413,10 @@ elif menu == "📊 Dashboard":
     st.subheader("Resumen General")
     c1, c2, c3 = st.columns(3)
     c1.metric("Total Empleados", total)
-    c2.metric("Entregados Completados",
-              f"{completos} de {total} ({(completos/total*100):.1f}%)")
+    c2.metric(
+        "Entregados Completados",
+        f"{completos} de {total} ({(completos / total * 100):.1f}%)" if total else "0",
+    )
     c3.metric("Pendientes", total - completos)
     st.progress(completos / total if total else 0)
 
@@ -329,34 +424,49 @@ elif menu == "📊 Dashboard":
     st.subheader("Detalle por Regalo")
     c1, c2 = st.columns(2)
     with c1:
-        st.metric("🍗 Pavo", f"{con_pavo} de {total} ({(con_pavo/total*100):.1f}%)")
+        st.metric(
+            "🍗 Pavo",
+            f"{con_pavo} de {total} ({(con_pavo / total * 100):.1f}%)" if total else "0",
+        )
         st.progress(con_pavo / total if total else 0)
     with c2:
-        st.metric("💳 Gift Card", f"{con_gc} de {total} ({(con_gc/total*100):.1f}%)")
+        st.metric(
+            "💳 Gift Card",
+            f"{con_gc} de {total} ({(con_gc / total * 100):.1f}%)" if total else "0",
+        )
         st.progress(con_gc / total if total else 0)
 
     st.markdown("---")
     st.subheader("Apertura por Compañía")
-    por_compania = df.groupby("compania").agg(
-        total=("codigo", "count"),
-        completos=("completo", "sum"),
-        con_pavo=("tiene_pavo", "sum"),
-        con_gc=("tiene_gift_card", "sum"),
-    ).reset_index()
-    por_compania["% Completos"] = (por_compania["completos"] / por_compania["total"] * 100).round(1)
-    por_compania["% Pavo"] = (por_compania["con_pavo"] / por_compania["total"] * 100).round(1)
-    por_compania["% Gift Card"] = (por_compania["con_gc"] / por_compania["total"] * 100).round(1)
+    if not df.empty and "compania" in df.columns:
+        por_compania = df.groupby("compania").agg(
+            total=("codigo", "count"),
+            completos=("completo", "sum"),
+            con_pavo=("tiene_pavo", "sum"),
+            con_gc=("tiene_gift_card", "sum"),
+        ).reset_index()
+        por_compania["% Completos"] = (por_compania["completos"] / por_compania["total"] * 100).round(1)
+        por_compania["% Pavo"] = (por_compania["con_pavo"] / por_compania["total"] * 100).round(1)
+        por_compania["% Gift Card"] = (por_compania["con_gc"] / por_compania["total"] * 100).round(1)
 
-    st.dataframe(
-        por_compania,
-        column_config={
-            "% Completos": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
-            "% Pavo": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
-            "% Gift Card": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
-        },
-        hide_index=True,
-        use_container_width=True,
-    )
+        st.dataframe(
+            por_compania,
+            column_config={
+                "% Completos": st.column_config.ProgressColumn(
+                    format="%.1f%%", min_value=0, max_value=100
+                ),
+                "% Pavo": st.column_config.ProgressColumn(
+                    format="%.1f%%", min_value=0, max_value=100
+                ),
+                "% Gift Card": st.column_config.ProgressColumn(
+                    format="%.1f%%", min_value=0, max_value=100
+                ),
+            },
+            hide_index=True,
+            use_container_width=True,
+        )
+    else:
+        st.info("No hay datos disponibles para mostrar.")
 
 # ============================================================
 # SECCIÓN 3: REPORTES
