@@ -61,6 +61,9 @@ def logout():
     st.session_state.pop("user", None)
     st.session_state.pop("supabase_client", None)
     st.session_state.pop("empleado_sel_codigo", None)
+    st.session_state.pop("busqueda_termino", None)
+    st.session_state.pop("ultimo_termino", None)
+    st.session_state.pop("animacion_registro", None)
     st.rerun()
 
 # ============================================================
@@ -220,7 +223,6 @@ def calcular_estado_entregas(df_empleados, df_entregas):
 
     df = df_empleados.copy()
 
-    # Asegurar que no haya columnas previas de estado
     for c in ["tiene_pavo", "tiene_gift_card", "completo", "incompleto", "codigo_empleado"]:
         if c in df.columns:
             df.drop(columns=[c], inplace=True)
@@ -229,7 +231,6 @@ def calcular_estado_entregas(df_empleados, df_entregas):
         df["tiene_pavo"] = 0
         df["tiene_gift_card"] = 0
     else:
-        # Agrupar conteos por empleado y tipo de regalo
         counts = (
             df_entregas.groupby(["codigo_empleado", "tipo_regalo"])
             .size()
@@ -241,7 +242,6 @@ def calcular_estado_entregas(df_empleados, df_entregas):
             columns={"pavo": "tiene_pavo", "gift_card": "tiene_gift_card"}
         )
 
-        # Garantizar que existan ambas columnas aunque falte un tipo de regalo
         if "tiene_pavo" not in counts.columns:
             counts["tiene_pavo"] = 0
         if "tiene_gift_card" not in counts.columns:
@@ -338,10 +338,43 @@ st.markdown("---")
 if menu == "📝 Registrar Entrega":
     st.header("Registrar Entrega de Regalo")
 
+    # Animación / confirmación tras un registro exitoso
+    if st.session_state.get("animacion_registro"):
+        st.balloons()
+        st.toast(st.session_state.get("mensaje_registro", "✅ Entrega registrada"), icon="🎉")
+        st.success(st.session_state.get("mensaje_registro", "✅ Entrega registrada"))
+        st.session_state["animacion_registro"] = False
+
     termino = st.text_input(
         "Buscar por código o nombre/apellido:",
         placeholder="Ej: 12345 o juan",
+        key="busqueda_termino",
     )
+
+    # --- Recuadro de resumen global debajo de la búsqueda ---
+    df_todos_emp = obtener_empleados()
+    df_todas_ent = obtener_entregas()
+    df_global = calcular_estado_entregas(df_todos_emp, df_todas_ent)
+
+    total_global = len(df_global)
+    completos_global = int(df_global["completo"].sum()) if total_global else 0
+    solo_pavo_global = int(
+        ((df_global["tiene_pavo"] == 1) & (df_global["tiene_gift_card"] == 0)).sum()
+    ) if total_global else 0
+    solo_gc_global = int(
+        ((df_global["tiene_pavo"] == 0) & (df_global["tiene_gift_card"] == 1)).sum()
+    ) if total_global else 0
+
+    pct_completos = (completos_global / total_global * 100) if total_global else 0.0
+    pct_solo_pavo = (solo_pavo_global / total_global * 100) if total_global else 0.0
+    pct_solo_gc = (solo_gc_global / total_global * 100) if total_global else 0.0
+
+    with st.container(border=True):
+        st.markdown(
+            f"**Completos:** {completos_global} de {total_global} ({pct_completos:.1f}%)  \n"
+            f"**Solo Pavo:** {solo_pavo_global} de {total_global} ({pct_solo_pavo:.1f}%)  \n"
+            f"**Solo Gift Card:** {solo_gc_global} de {total_global} ({pct_solo_gc:.1f}%)"
+        )
 
     # Si cambia el término de búsqueda, limpiar la selección previa
     if termino != st.session_state.get("ultimo_termino", ""):
@@ -355,8 +388,7 @@ if menu == "📝 Registrar Entrega":
             st.warning(f"No se encontraron empleados con el criterio: **{termino}**")
             diagnostico_busqueda(termino)
         else:
-            df_entregas = obtener_entregas()
-            df_resultados = calcular_estado_entregas(df_resultados, df_entregas)
+            df_resultados = calcular_estado_entregas(df_resultados, df_todas_ent)
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
 
@@ -464,7 +496,12 @@ if menu == "📝 Registrar Entrega":
                                     errores.append(f"Gift Card: {err}")
 
                             if exitos:
-                                st.success(f"✅ Registrado(s): {', '.join(exitos)}")
+                                st.session_state["mensaje_registro"] = (
+                                    f"✅ Registrado(s): {', '.join(exitos)}"
+                                )
+                                st.session_state["animacion_registro"] = True
+                                st.session_state["busqueda_termino"] = ""
+                                st.session_state.pop("ultimo_termino", None)
                                 st.session_state.pop("empleado_sel_codigo", None)
                                 st.rerun()
                             for e in errores:
