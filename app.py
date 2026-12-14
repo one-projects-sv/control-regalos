@@ -60,6 +60,7 @@ def logout():
         pass
     st.session_state.pop("user", None)
     st.session_state.pop("supabase_client", None)
+    st.session_state.pop("empleado_sel_codigo", None)
     st.rerun()
 
 # ============================================================
@@ -186,7 +187,6 @@ def registrar_entrega(codigo, tipo_regalo):
     except Exception as e:
         msg = str(e)
 
-        # 42501: RLS bloqueando
         if "42501" in msg or "row-level security" in msg.lower():
             return False, (
                 "RLS bloqueando INSERT en `entregas`. Ejecuta en Supabase:\n\n"
@@ -196,35 +196,61 @@ def registrar_entrega(codigo, tipo_regalo):
                 "```"
             )
 
-        # 23505: duplicado (por la restricción UNIQUE)
         if "23505" in msg or "duplicate key" in msg.lower():
             return False, "Este regalo ya fue registrado para este empleado (duplicado)."
 
-        # 23503: FK violada
         if "23503" in msg or "foreign key" in msg.lower():
             return False, "El código de empleado no existe en la tabla `listado`."
 
-        # Cualquier otro error: mostrarlo tal cual
         return False, f"Error inesperado: {msg}"
 
 def calcular_estado_entregas(df_empleados, df_entregas):
-    if df_entregas.empty:
-        df = df_empleados.copy()
+    """
+    Añade columnas tiene_pavo, tiene_gift_card, completo e incompleto.
+    Garantiza que ambas columnas existan aunque la tabla entregas
+    solo tenga registros de uno de los dos regalos.
+    """
+    if df_empleados is None or df_empleados.empty:
+        return pd.DataFrame(
+            columns=[
+                "codigo", "nombre", "compania", "area",
+                "tiene_pavo", "tiene_gift_card", "completo", "incompleto",
+            ]
+        )
+
+    df = df_empleados.copy()
+
+    # Asegurar que no haya columnas previas de estado
+    for c in ["tiene_pavo", "tiene_gift_card", "completo", "incompleto", "codigo_empleado"]:
+        if c in df.columns:
+            df.drop(columns=[c], inplace=True)
+
+    if df_entregas is None or df_entregas.empty:
         df["tiene_pavo"] = 0
         df["tiene_gift_card"] = 0
     else:
-        pivot = df_entregas.pivot_table(
-            index="codigo_empleado",
-            columns="tipo_regalo",
-            values="id",
-            aggfunc="count",
-        ).fillna(0).astype(int).reset_index()
-        pivot.columns.name = None
-        pivot.rename(columns={"pavo": "tiene_pavo", "gift_card": "tiene_gift_card"}, inplace=True)
+        # Agrupar conteos por empleado y tipo de regalo
+        counts = (
+            df_entregas.groupby(["codigo_empleado", "tipo_regalo"])
+            .size()
+            .unstack(fill_value=0)
+            .reset_index()
+        )
+        counts.columns.name = None
+        counts = counts.rename(
+            columns={"pavo": "tiene_pavo", "gift_card": "tiene_gift_card"}
+        )
 
-        df = df_empleados.merge(pivot, left_on="codigo", right_on="codigo_empleado", how="left")
-        df[["tiene_pavo", "tiene_gift_card"]] = df[["tiene_pavo", "tiene_gift_card"]].fillna(0).astype(int)
+        # Garantizar que existan ambas columnas aunque falte un tipo de regalo
+        if "tiene_pavo" not in counts.columns:
+            counts["tiene_pavo"] = 0
+        if "tiene_gift_card" not in counts.columns:
+            counts["tiene_gift_card"] = 0
+
+        df = df.merge(counts, left_on="codigo", right_on="codigo_empleado", how="left")
         df.drop(columns=["codigo_empleado"], inplace=True, errors="ignore")
+        df["tiene_pavo"] = df["tiene_pavo"].fillna(0).astype(int)
+        df["tiene_gift_card"] = df["tiene_gift_card"].fillna(0).astype(int)
 
     df["completo"] = (df["tiene_pavo"] == 1) & (df["tiene_gift_card"] == 1)
     df["incompleto"] = ((df["tiene_pavo"] == 1) ^ (df["tiene_gift_card"] == 1))
@@ -317,6 +343,11 @@ if menu == "📝 Registrar Entrega":
         placeholder="Ej: 12345 o juan",
     )
 
+    # Si cambia el término de búsqueda, limpiar la selección previa
+    if termino != st.session_state.get("ultimo_termino", ""):
+        st.session_state["ultimo_termino"] = termino
+        st.session_state.pop("empleado_sel_codigo", None)
+
     if termino:
         df_resultados = buscar_empleados(termino)
 
@@ -328,16 +359,51 @@ if menu == "📝 Registrar Entrega":
             df_resultados = calcular_estado_entregas(df_resultados, df_entregas)
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
-            st.subheader("Selecciona el empleado:")
-            opciones = df_resultados.apply(
-                lambda r: f"{r['codigo']} - {r['nombre']} ({r['compania']})", axis=1
-            ).tolist()
-            seleccion = st.selectbox("Empleados encontrados:", opciones)
 
-            if seleccion:
-                codigo_sel = int(seleccion.split(" - ")[0])
+            # ----------------------------------------------------
+            # LISTA VISIBLE DE COINCIDENCIAS (no desplegable)
+            # ----------------------------------------------------
+            st.subheader("Coincidencias encontradas:")
+            for _, r in df_resultados.iterrows():
+                cod = int(r["codigo"])
+                ya_pavo = r["tiene_pavo"] == 1
+                ya_gc = r["tiene_gift_card"] == 1
+
+                with st.container(border=True):
+                    c1, c2, c3, c4 = st.columns([4, 2, 2, 1.3])
+                    with c1:
+                        st.markdown(f"**{cod} - {r['nombre']}**")
+                        st.caption(f"Área: {r.get('area', 'N/A')}")
+                    with c2:
+                        st.caption(f"Compañía: **{r['compania']}**")
+                    with c3:
+                        st.markdown(
+                            f"🍗 Pavo: {'✅' if ya_pavo else '❌'}  \n"
+                            f"💳 Gift Card: {'✅' if ya_gc else '❌'}"
+                        )
+                    with c4:
+                        if st.button(
+                            "Seleccionar",
+                            key=f"sel_{cod}",
+                            use_container_width=True,
+                            type=(
+                                "primary"
+                                if st.session_state.get("empleado_sel_codigo") == cod
+                                else "secondary"
+                            ),
+                        ):
+                            st.session_state["empleado_sel_codigo"] = cod
+                            st.rerun()
+
+            # ----------------------------------------------------
+            # PANEL DE REGISTRO PARA EL EMPLEADO SELECCIONADO
+            # ----------------------------------------------------
+            codigo_sel = st.session_state.get("empleado_sel_codigo")
+            if codigo_sel is not None and codigo_sel in df_resultados["codigo"].values:
+                st.markdown("---")
                 empleado = df_resultados[df_resultados["codigo"] == codigo_sel].iloc[0]
 
+                st.subheader("Empleado seleccionado")
                 st.markdown(
                     f"**Empleado:** {empleado['nombre']}  \n"
                     f"**Código:** {empleado['codigo']}  \n"
@@ -399,6 +465,7 @@ if menu == "📝 Registrar Entrega":
 
                             if exitos:
                                 st.success(f"✅ Registrado(s): {', '.join(exitos)}")
+                                st.session_state.pop("empleado_sel_codigo", None)
                                 st.rerun()
                             for e in errores:
                                 st.error(e)
@@ -414,9 +481,9 @@ elif menu == "📊 Dashboard":
     df = calcular_estado_entregas(df_empleados, df_entregas)
 
     total = len(df)
-    completos = int(df["completo"].sum())
-    con_pavo = int((df["tiene_pavo"] == 1).sum())
-    con_gc = int((df["tiene_gift_card"] == 1).sum())
+    completos = int(df["completo"].sum()) if total else 0
+    con_pavo = int((df["tiene_pavo"] == 1).sum()) if total else 0
+    con_gc = int((df["tiene_gift_card"] == 1).sum()) if total else 0
 
     st.subheader("Resumen General")
     c1, c2, c3 = st.columns(3)
@@ -486,35 +553,40 @@ elif menu == "📄 Reportes":
     df_entregas = obtener_entregas()
     df = calcular_estado_entregas(df_empleados, df_entregas)
 
-    df["orden_grupo"] = df["completo"].apply(lambda x: 0 if x else 1)
-    df = df.sort_values(["compania", "orden_grupo", "nombre"])
+    if not df.empty:
+        df["orden_grupo"] = df["completo"].apply(lambda x: 0 if x else 1)
+        df = df.sort_values(["compania", "orden_grupo", "nombre"])
 
     st.subheader("Vista Previa")
     columnas = ["codigo", "nombre", "compania", "area",
                 "tiene_pavo", "tiene_gift_card", "completo"]
-    df_mostrar = df[columnas].copy()
-    df_mostrar["tiene_pavo"] = df_mostrar["tiene_pavo"].apply(lambda x: "✅" if x == 1 else "❌")
-    df_mostrar["tiene_gift_card"] = df_mostrar["tiene_gift_card"].apply(lambda x: "✅" if x == 1 else "❌")
-    df_mostrar["completo"] = df_mostrar["completo"].apply(lambda x: "Completado" if x else "Incompleto")
-    st.dataframe(df_mostrar, hide_index=True, use_container_width=True)
+    if df.empty:
+        st.info("No hay empleados para mostrar.")
+    else:
+        df_mostrar = df[columnas].copy()
+        df_mostrar["tiene_pavo"] = df_mostrar["tiene_pavo"].apply(lambda x: "✅" if x == 1 else "❌")
+        df_mostrar["tiene_gift_card"] = df_mostrar["tiene_gift_card"].apply(lambda x: "✅" if x == 1 else "❌")
+        df_mostrar["completo"] = df_mostrar["completo"].apply(lambda x: "Completado" if x else "Incompleto")
+        st.dataframe(df_mostrar, hide_index=True, use_container_width=True)
 
     st.markdown("---")
 
-    csv = df[columnas].to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "📥 Descargar CSV",
-        data=csv,
-        file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    if st.button("📄 Generar PDF", use_container_width=True):
-        pdf_bytes = generar_pdf(df, "Reporte de Entregas de Regalos")
+    if not df.empty:
+        csv = df[columnas].to_csv(index=False).encode("utf-8")
         st.download_button(
-            "📥 Descargar PDF",
-            data=pdf_bytes,
-            file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
-            mime="application/pdf",
+            "📥 Descargar CSV",
+            data=csv,
+            file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            mime="text/csv",
             use_container_width=True,
         )
+
+        if st.button("📄 Generar PDF", use_container_width=True):
+            pdf_bytes = generar_pdf(df, "Reporte de Entregas de Regalos")
+            st.download_button(
+                "📥 Descargar PDF",
+                data=pdf_bytes,
+                file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
