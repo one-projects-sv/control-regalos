@@ -10,11 +10,6 @@ st.set_page_config(page_title="Control de Entrega de Regalos", layout="wide")
 # CLIENTE SUPABASE POR SESIÓN
 # ============================================================
 def get_supabase():
-    """
-    Crea un cliente Supabase aislado por sesión de navegador.
-    NO usar @st.cache_resource: en Streamlit todos los usuarios
-    comparten recursos cacheados y se filtraría la sesión de auth.
-    """
     if "supabase_client" not in st.session_state:
         st.session_state.supabase_client = create_client(
             st.secrets["SUPABASE_URL"],
@@ -58,12 +53,10 @@ def logout():
         get_supabase().auth.sign_out()
     except Exception:
         pass
-    st.session_state.pop("user", None)
-    st.session_state.pop("supabase_client", None)
-    st.session_state.pop("empleado_sel_codigo", None)
-    st.session_state.pop("busqueda_termino", None)
-    st.session_state.pop("ultimo_termino", None)
-    st.session_state.pop("animacion_registro", None)
+    for key in ["user", "supabase_client", "empleado_sel_codigo", 
+                "busqueda_termino", "ultimo_termino", "animacion_registro", 
+                "limpiar_busqueda", "mensaje_registro"]:
+        st.session_state.pop(key, None)
     st.rerun()
 
 # ============================================================
@@ -95,11 +88,6 @@ def obtener_entregas():
     return pd.DataFrame(resp.data)
 
 def buscar_empleados(termino):
-    """
-    Busca empleados por código o nombre.
-    Consultas separadas (sin or_()) porque el filtro compuesto
-    or_() con ilike falla silenciosamente en varias versiones.
-    """
     if not termino or not termino.strip():
         return pd.DataFrame()
 
@@ -179,7 +167,6 @@ def diagnostico_busqueda(termino):
             st.error(f"Error de conexión con Supabase: {e}")
 
 def registrar_entrega(codigo, tipo_regalo):
-    """Inserta una entrega con errores traducidos a mensajes claros."""
     try:
         get_supabase().table("entregas").insert({
             "codigo_empleado": codigo,
@@ -208,11 +195,6 @@ def registrar_entrega(codigo, tipo_regalo):
         return False, f"Error inesperado: {msg}"
 
 def calcular_estado_entregas(df_empleados, df_entregas):
-    """
-    Añade columnas tiene_pavo, tiene_gift_card, completo e incompleto.
-    Garantiza que ambas columnas existan aunque la tabla entregas
-    solo tenga registros de uno de los dos regalos.
-    """
     if df_empleados is None or df_empleados.empty:
         return pd.DataFrame(
             columns=[
@@ -338,20 +320,28 @@ st.markdown("---")
 if menu == "📝 Registrar Entrega":
     st.header("Registrar Entrega de Regalo")
 
-    # Animación / confirmación tras un registro exitoso
+    # --- 1. Limpiar búsqueda ANTES de instanciar el widget ---
+    if st.session_state.get("limpiar_busqueda"):
+        st.session_state["busqueda_termino"] = ""
+        st.session_state.pop("ultimo_termino", None)
+        st.session_state.pop("empleado_sel_codigo", None)
+        st.session_state["limpiar_busqueda"] = False
+
+    # --- 2. Animación de confirmación (tras un registro exitoso) ---
     if st.session_state.get("animacion_registro"):
         st.balloons()
         st.toast(st.session_state.get("mensaje_registro", "✅ Entrega registrada"), icon="🎉")
         st.success(st.session_state.get("mensaje_registro", "✅ Entrega registrada"))
         st.session_state["animacion_registro"] = False
 
+    # --- 3. Widget de búsqueda ---
     termino = st.text_input(
         "Buscar por código o nombre/apellido:",
         placeholder="Ej: 12345 o juan",
         key="busqueda_termino",
     )
 
-    # --- Recuadro de resumen global debajo de la búsqueda ---
+    # --- 4. Recuadro de resumen global debajo de la búsqueda ---
     df_todos_emp = obtener_empleados()
     df_todas_ent = obtener_entregas()
     df_global = calcular_estado_entregas(df_todos_emp, df_todas_ent)
@@ -376,7 +366,7 @@ if menu == "📝 Registrar Entrega":
             f"**Solo Gift Card:** {solo_gc_global} de {total_global} ({pct_solo_gc:.1f}%)"
         )
 
-    # Si cambia el término de búsqueda, limpiar la selección previa
+    # --- 5. Si cambia el término, limpiar selección previa ---
     if termino != st.session_state.get("ultimo_termino", ""):
         st.session_state["ultimo_termino"] = termino
         st.session_state.pop("empleado_sel_codigo", None)
@@ -392,9 +382,7 @@ if menu == "📝 Registrar Entrega":
 
             st.success(f"Se encontraron **{len(df_resultados)}** coincidencia(s).")
 
-            # ----------------------------------------------------
-            # LISTA VISIBLE DE COINCIDENCIAS (no desplegable)
-            # ----------------------------------------------------
+            # --- Lista visible de coincidencias ---
             st.subheader("Coincidencias encontradas:")
             for _, r in df_resultados.iterrows():
                 cod = int(r["codigo"])
@@ -427,9 +415,7 @@ if menu == "📝 Registrar Entrega":
                             st.session_state["empleado_sel_codigo"] = cod
                             st.rerun()
 
-            # ----------------------------------------------------
-            # PANEL DE REGISTRO PARA EL EMPLEADO SELECCIONADO
-            # ----------------------------------------------------
+            # --- Panel de registro ---
             codigo_sel = st.session_state.get("empleado_sel_codigo")
             if codigo_sel is not None and codigo_sel in df_resultados["codigo"].values:
                 st.markdown("---")
@@ -500,9 +486,7 @@ if menu == "📝 Registrar Entrega":
                                     f"✅ Registrado(s): {', '.join(exitos)}"
                                 )
                                 st.session_state["animacion_registro"] = True
-                                st.session_state["busqueda_termino"] = ""
-                                st.session_state.pop("ultimo_termino", None)
-                                st.session_state.pop("empleado_sel_codigo", None)
+                                st.session_state["limpiar_busqueda"] = True
                                 st.rerun()
                             for e in errores:
                                 st.error(e)
