@@ -281,7 +281,9 @@ def generar_pdf(df, titulo="Reporte de Entregas", subtitulo=""):
     if df is None or df.empty:
         pdf.set_font("Arial", "B", 11)
         pdf.cell(0, 10, "No hay registros para los filtros seleccionados.", ln=True, align="C")
-        return bytes(pdf.output(dest="S").encode("latin-1"))
+        # CORRECCIÓN: pdf.output() devuelve bytearray; se convierte a bytes directamente
+        out = pdf.output()
+        return bytes(out) if isinstance(out, (bytes, bytearray)) else out.encode("latin-1")
 
     for compania, grupo in df.groupby("compania", sort=True):
         # Encabezado de compañía
@@ -330,7 +332,9 @@ def generar_pdf(df, titulo="Reporte de Entregas", subtitulo=""):
 
         pdf.ln(2)
 
-    return bytes(pdf.output(dest="S").encode("latin-1"))
+    # CORRECCIÓN FINAL: convertir bytearray a bytes
+    out = pdf.output()
+    return bytes(out) if isinstance(out, (bytes, bytearray)) else out.encode("latin-1")
 
 def render_botones_filtro(opciones, key_estado, etiqueta, cols_por_fila=4):
     """Renderiza una fila/grid de botones para seleccionar un filtro."""
