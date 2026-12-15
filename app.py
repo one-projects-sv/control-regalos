@@ -61,7 +61,8 @@ def logout():
     for key in [
         "user", "supabase_client", "empleado_sel_codigo", "empleado_sel_data",
         "busqueda_termino", "ultimo_termino", "animacion_registro",
-        "limpiar_solo_busqueda", "limpiar_todo", "mensaje_registro"
+        "limpiar_solo_busqueda", "limpiar_todo", "mensaje_registro",
+        "rep_estado", "rep_compania",
     ]:
         st.session_state.pop(key, None)
     st.rerun()
@@ -256,61 +257,101 @@ def calcular_estado_entregas(df_empleados, df_entregas):
     df["incompleto"] = ((df["tiene_pavo"] == 1) ^ (df["tiene_gift_card"] == 1))
     return df
 
-def generar_pdf(df, titulo="Reporte de Entregas"):
+def _pdf_safe(texto):
+    """Convierte cualquier texto a latin-1 seguro para FPDF."""
+    return str(texto).encode("latin-1", errors="replace").decode("latin-1")
+
+def generar_pdf(df, titulo="Reporte de Entregas", subtitulo=""):
     pdf = FPDF()
     pdf.add_page()
+
+    # Título
     pdf.set_font("Arial", "B", 16)
-    pdf.cell(0, 10, titulo, ln=True, align="C")
+    pdf.cell(0, 10, _pdf_safe(titulo), ln=True, align="C")
     pdf.ln(2)
 
+    # Metadatos
     pdf.set_font("Arial", "I", 9)
-    pdf.cell(0, 6, f"Generado: {datetime.now().strftime('%Y-%m-%d %H:%M')} por {usuario_email}", ln=True, align="C")
+    meta = f"Generado: {datetime.now().strftime('%Y-%m-%d %H:%M')} por {usuario_email}"
+    pdf.cell(0, 6, _pdf_safe(meta), ln=True, align="C")
+    if subtitulo:
+        pdf.cell(0, 6, _pdf_safe(subtitulo), ln=True, align="C")
     pdf.ln(4)
 
+    if df is None or df.empty:
+        pdf.set_font("Arial", "B", 11)
+        pdf.cell(0, 10, "No hay registros para los filtros seleccionados.", ln=True, align="C")
+        return bytes(pdf.output(dest="S").encode("latin-1"))
+
     for compania, grupo in df.groupby("compania", sort=True):
+        # Encabezado de compañía
         pdf.set_font("Arial", "B", 12)
         pdf.set_fill_color(220, 230, 245)
-        pdf.cell(0, 8, f"  Compañía: {compania}", ln=True, fill=True)
+        pdf.cell(0, 8, _pdf_safe(f"  Compania: {str(compania)[:55]}"), ln=True, fill=True)
 
+        # Cabeceras de columnas
         pdf.set_font("Arial", "B", 9)
-        pdf.cell(20, 7, "Código", border=1)
+        pdf.cell(20, 7, "Codigo", border=1)
         pdf.cell(70, 7, "Nombre", border=1)
         pdf.cell(30, 7, "Pavo", border=1)
         pdf.cell(30, 7, "Gift Card", border=1)
         pdf.cell(35, 7, "Estado", border=1)
         pdf.ln()
 
+        # Subgrupo Completados
         completados = grupo[grupo["completo"] == True]
         if not completados.empty:
             pdf.set_font("Arial", "B", 9)
             pdf.set_fill_color(200, 240, 200)
-            pdf.cell(0, 6, "  ✓ Completados (Pavo + Gift Card)", ln=True, fill=True)
+            pdf.cell(0, 6, "  Completados (Pavo + Gift Card)", ln=True, fill=True)
             pdf.set_font("Arial", "", 9)
             for _, r in completados.iterrows():
-                pdf.cell(20, 6, str(r["codigo"]), border=1)
-                pdf.cell(70, 6, str(r["nombre"])[:38], border=1)
-                pdf.cell(30, 6, "✓", border=1)
-                pdf.cell(30, 6, "✓", border=1)
+                pdf.cell(20, 6, _pdf_safe(r["codigo"]), border=1)
+                pdf.cell(70, 6, _pdf_safe(str(r["nombre"])[:38]), border=1)
+                pdf.cell(30, 6, "SI", border=1)
+                pdf.cell(30, 6, "SI", border=1)
                 pdf.cell(35, 6, "Completado", border=1)
                 pdf.ln()
 
+        # Subgrupo Incompletos
         incompletos = grupo[grupo["completo"] == False]
         if not incompletos.empty:
             pdf.set_font("Arial", "B", 9)
             pdf.set_fill_color(250, 235, 200)
-            pdf.cell(0, 6, "  ⚠ Incompletos", ln=True, fill=True)
+            pdf.cell(0, 6, "  Incompletos", ln=True, fill=True)
             pdf.set_font("Arial", "", 9)
             for _, r in incompletos.iterrows():
-                pdf.cell(20, 6, str(r["codigo"]), border=1)
-                pdf.cell(70, 6, str(r["nombre"])[:38], border=1)
-                pdf.cell(30, 6, "✓" if r["tiene_pavo"] == 1 else "—", border=1)
-                pdf.cell(30, 6, "✓" if r["tiene_gift_card"] == 1 else "—", border=1)
+                pdf.cell(20, 6, _pdf_safe(r["codigo"]), border=1)
+                pdf.cell(70, 6, _pdf_safe(str(r["nombre"])[:38]), border=1)
+                pdf.cell(30, 6, "SI" if r["tiene_pavo"] == 1 else "-", border=1)
+                pdf.cell(30, 6, "SI" if r["tiene_gift_card"] == 1 else "-", border=1)
                 pdf.cell(35, 6, "Incompleto", border=1)
                 pdf.ln()
 
         pdf.ln(2)
 
     return bytes(pdf.output(dest="S").encode("latin-1"))
+
+def render_botones_filtro(opciones, key_estado, etiqueta, cols_por_fila=4):
+    """Renderiza una fila/grid de botones para seleccionar un filtro."""
+    if key_estado not in st.session_state or st.session_state[key_estado] not in opciones:
+        st.session_state[key_estado] = opciones[0]
+
+    st.caption(etiqueta)
+    for i in range(0, len(opciones), cols_por_fila):
+        bloque = opciones[i:i + cols_por_fila]
+        cols = st.columns(cols_por_fila)
+        for j, op in enumerate(bloque):
+            with cols[j]:
+                es_actual = st.session_state[key_estado] == op
+                if st.button(
+                    str(op),
+                    key=f"{key_estado}_{op}",
+                    use_container_width=True,
+                    type="primary" if es_actual else "secondary",
+                ):
+                    st.session_state[key_estado] = op
+                    st.rerun()
 
 # ============================================================
 # SIDEBAR
@@ -607,13 +648,61 @@ elif menu == "📄 Reportes":
         df["orden_grupo"] = df["completo"].apply(lambda x: 0 if x else 1)
         df = df.sort_values(["compania", "orden_grupo", "nombre"])
 
+    # --------------------------------------------------------
+    # FILTROS CON BOTONES
+    # --------------------------------------------------------
+    st.subheader("Filtros del Reporte")
+
+    # Botones de Estado
+    render_botones_filtro(
+        ["Todos", "Completados", "Incompletos"],
+        key_estado="rep_estado",
+        etiqueta="Estado:",
+        cols_por_fila=3,
+    )
+
+    # Botones de Compañía ("Todas" + una por cada compañía)
+    if not df.empty and "compania" in df.columns:
+        companias = sorted([str(c) for c in df["compania"].dropna().unique().tolist()])
+        opciones_compania = ["Todas"] + companias
+    else:
+        opciones_compania = ["Todas"]
+
+    render_botones_filtro(
+        opciones_compania,
+        key_estado="rep_compania",
+        etiqueta="Compañía:",
+        cols_por_fila=4,
+    )
+
+    # Aplicar filtros
+    df_filtrado = df.copy()
+    estado_sel = st.session_state.get("rep_estado", "Todos")
+    compania_sel = st.session_state.get("rep_compania", "Todas")
+
+    if not df_filtrado.empty:
+        if estado_sel == "Completados":
+            df_filtrado = df_filtrado[df_filtrado["completo"] == True]
+        elif estado_sel == "Incompletos":
+            df_filtrado = df_filtrado[df_filtrado["completo"] == False]
+
+        if compania_sel != "Todas" and "compania" in df_filtrado.columns:
+            df_filtrado = df_filtrado[df_filtrado["compania"].astype(str) == compania_sel]
+
+    st.info(
+        f"Mostrando **{len(df_filtrado)}** empleado(s) — "
+        f"Estado: **{estado_sel}** | Compañía: **{compania_sel}**"
+    )
+
+    st.markdown("---")
     st.subheader("Vista Previa")
     columnas = ["codigo", "nombre", "compania", "area",
                 "tiene_pavo", "tiene_gift_card", "completo"]
-    if df.empty:
-        st.info("No hay empleados para mostrar.")
+
+    if df_filtrado.empty:
+        st.warning("No hay empleados que coincidan con los filtros seleccionados.")
     else:
-        df_mostrar = df[columnas].copy()
+        df_mostrar = df_filtrado[columnas].copy()
         df_mostrar["tiene_pavo"] = df_mostrar["tiene_pavo"].apply(lambda x: "✅" if x == 1 else "❌")
         df_mostrar["tiene_gift_card"] = df_mostrar["tiene_gift_card"].apply(lambda x: "✅" if x == 1 else "❌")
         df_mostrar["completo"] = df_mostrar["completo"].apply(lambda x: "Completado" if x else "Incompleto")
@@ -621,22 +710,38 @@ elif menu == "📄 Reportes":
 
     st.markdown("---")
 
-    if not df.empty:
-        csv = df[columnas].to_csv(index=False).encode("utf-8")
+    # --------------------------------------------------------
+    # DESCARGAS FILTRADAS
+    # --------------------------------------------------------
+    if not df_filtrado.empty:
+        sufijo_estado = estado_sel.lower().replace(" ", "_")
+        sufijo_compania = compania_sel.lower().replace(" ", "_").replace("/", "_")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+
+        # CSV
+        csv = df_filtrado[columnas].to_csv(index=False).encode("utf-8")
         st.download_button(
-            "📥 Descargar CSV",
+            "📥 Descargar CSV (según filtros)",
             data=csv,
-            file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            file_name=f"reporte_{sufijo_estado}_{sufijo_compania}_{timestamp}.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
-        if st.button("📄 Generar PDF", use_container_width=True):
-            pdf_bytes = generar_pdf(df, "Reporte de Entregas de Regalos")
+        # PDF
+        if st.button("📄 Generar PDF (según filtros)", use_container_width=True):
+            subtitulo = f"Filtro Estado: {estado_sel} | Compania: {compania_sel}"
+            pdf_bytes = generar_pdf(
+                df_filtrado,
+                "Reporte de Entregas de Regalos",
+                subtitulo=subtitulo,
+            )
             st.download_button(
                 "📥 Descargar PDF",
                 data=pdf_bytes,
-                file_name=f"reporte_entregas_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                file_name=f"reporte_{sufijo_estado}_{sufijo_compania}_{timestamp}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+    else:
+        st.caption("Ajusta los filtros para habilitar las descargas.")
