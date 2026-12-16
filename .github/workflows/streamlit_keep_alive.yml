@@ -1,0 +1,16 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    # Se ejecuta cada 2 horas. Ajusta el cron a tu gusto.
+    # El formato es: minuto hora día-del-mes mes día-de-la-semana
+    - cron: '0 */2 * * *'
+  workflow_dispatch: # Permite ejecutarlo manualmente desde la pestaña "Actions"
+
+jobs:
+  ping-app:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send request to keep app alive
+        run: |
+          curl -s -o /dev/null -w "%{http_code}\n" ${{ secrets.STREAMLIT_APP_URL }}
